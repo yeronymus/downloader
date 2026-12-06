@@ -1,26 +1,33 @@
 # Telegram Media Downloader Bot
 
-Гибридный Telegram-бот на `aiogram 3` + `yt-dlp` + `gallery-dl` для скачивания:
-- **TikTok** (видео, короткие ссылки `vm.tiktok.com` / `vt.tiktok.com`, фото-слайд-шоу `/photo/` + фоновое аудио);
-- **Instagram** (Reels, посты `/p/`, карусели);
-- **YouTube Shorts** (`/shorts/...`, при помощи JS-рантайма `deno`).
+A hybrid Telegram bot built with `aiogram 3`, `yt-dlp`, `gallery-dl`, and `deno` for downloading media from:
+- **TikTok** (videos, short links `vm.tiktok.com` / `vt.tiktok.com`, `/photo/` slideshows + background audio);
+- **Instagram** (Reels, `/p/` posts, multi-item carousels);
+- **YouTube Shorts** (`/shorts/<id>`, powered by the `deno` JavaScript runtime).
 
-Бот работает в read-only Docker-контейнере от непривилегированного пользователя (`1000:1000`) с временным хранилищем `tmpfs` в RAM и горячей перезагрузкой `access.json`.
+The bot runs inside a hardened, read-only Docker container as an unprivileged user (`1000:1000`), processes all downloads in RAM (`tmpfs`), validates domains strictly against SSRF and argument injection, and supports hot-reloading `access.json`.
 
-## Автоматическое обновление экстракторов (CI/CD + Watchtower)
+## Architecture & Security
 
-Так как TikTok, Instagram и YouTube регулярно меняют API и защиту:
-1. **GitHub Actions** ([docker.yml](.github/workflows/docker.yml)) каждый день в `03:00 UTC` (а также при пуше в `main` или ручном запуске) прогоняет тесты и пересобирает образ `ghcr.io/yeronymus/downloader:latest` с `--no-cache` и свежими версиями `yt-dlp`, `gallery-dl`, `deno` и `aiogram`.
-2. **Watchtower** (`tg-media-bot-watchtower` на базе поддерживаемого форка `nickfedor/watchtower`, совместимого с Docker Engine 29+) изолирован в scope `downloader` (`WATCHTOWER_LABEL_ENABLE=true`, `WATCHTOWER_SCOPE=downloader`), каждые 30 минут проверяет GHCR и автоматически обновляет `tg-media-bot`, не затрагивая остальные контейнеры на сервере.
+- **Dual-extractor fallback:** `yt-dlp` handles videos and YouTube Shorts with metadata, while `gallery-dl` handles Instagram `/p/` carousels and TikTok `/photo/` slideshows. Short links like `vm.tiktok.com` automatically fall back between extractors, and TikTok slideshows also deliver the background audio track.
+- **Telegram limit handling:** Oversized videos (>49 MB) are re-encoded with `ffmpeg`; `.webp`/`.avif`/`.heic` and oversized images (>9.5 MB or `width + height > 9800`) are normalized to JPEG via `Pillow`/`ffmpeg`; carousels over 10 items are balanced cleanly (e.g., `11 -> 9 + 2`) to satisfy `sendMediaGroup`'s 2–10 item rule.
+- **Hardened runtime:** `read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]`, non-root `1000:1000`, `/tmp` mounted as `tmpfs` (`noexec,nosuid`), isolated read-only cookies directory, and strict hostname matching with `--` before URLs.
+- **Hot-reloaded access control:** `AccessManager` watches `access.json` `mtime_ns` (falling back safely to the last valid state if malformed) and performs atomic `fsync` + `os.replace` writes for admin commands.
 
-> **Важно для первого запуска:** если пакет `downloader` в GitHub Container Registry создан как приватный, Watchtower получит `unauthorized`/`denied` при проверке образа. Откройте настройки пакета (`https://github.com/users/yeronymus/packages/container/downloader/settings`) и переключите Visibility на **Public**.
+## Automatic Extractor Updates (CI/CD + Watchtower)
 
-## Быстрый старт на сервере
+Because TikTok, Instagram, and YouTube frequently change their APIs and anti-bot checks:
+1. **GitHub Actions** ([docker.yml](.github/workflows/docker.yml)) runs unit tests and rebuilds `ghcr.io/yeronymus/downloader:latest` daily at `03:00 UTC` (with `--no-cache` and `--pull`, pulling fresh `yt-dlp`, `gallery-dl`, `deno`, and `aiogram` releases), as well as on every push to `main` or manual dispatch.
+2. **Watchtower** (`tg-media-bot-watchtower`, using `nickfedor/watchtower:latest` for full Docker Engine 29+ API compatibility) runs in an isolated scope (`WATCHTOWER_LABEL_ENABLE=true`, `WATCHTOWER_SCOPE=downloader`), polling GHCR every 30 minutes and recreating `tg-media-bot` automatically without touching any other containers on the host.
 
-1. **Настройка бота в `@BotFather`:**
-   - Выполните `/setprivacy` -> выберите бота -> `Disable` (чтобы бот видел ссылки в групповых чатах).
+> **First-time GHCR note:** New GitHub Container Registry packages default to Private. If Watchtower logs `unauthorized` or `denied`, open `https://github.com/users/yeronymus/packages/container/downloader/settings` and set the package visibility to **Public**.
 
-2. **Клонирование и подготовка конфигов:**
+## Quick Start on a Server
+
+1. **Configure BotFather:**
+   - Run `/setprivacy` -> select your bot -> `Disable` (required so the bot can read links in group chats).
+
+2. **Clone and create runtime files:**
    ```bash
    git clone https://github.com/yeronymus/downloader.git /home/yeronym/downloader
    cd /home/yeronym/downloader
@@ -29,32 +36,30 @@
    cp data/access.json.example data/access.json
    chmod 600 .env data/access.json
    ```
-   - Впишите `BOT_TOKEN` в `.env`.
-   - Укажите свой Telegram user ID в `admins` внутри `data/access.json`.
-   - Убедитесь, что владелец `data` — пользователь контейнера (`1000:1000`):
+   - Set `BOT_TOKEN` in `.env`.
+   - Add your Telegram user ID to `admins` in `data/access.json`.
+   - Ensure `data/` is owned by UID/GID `1000:1000`:
      ```bash
      sudo chown -R 1000:1000 data
      ```
 
-3. **Опциональные cookies (для закрытых постов/каруселей):**
-   - Экспортируйте cookies в Netscape-формате:
-     - `cookies/instagram.txt` — для Instagram;
-     - `cookies/tiktok.txt` — для TikTok.
-   - Директория `./cookies` монтируется в контейнер в режиме `ro` (только чтение).
+3. **Optional cookies (for login-gated Instagram/TikTok posts):**
+   - Export cookies in Netscape format to:
+     - `cookies/instagram.txt`
+     - `cookies/tiktok.txt`
+   - `./cookies` is mounted read-only (`/app/cookies:ro`).
 
-4. **Запуск:**
+4. **Start the stack:**
    ```bash
    docker compose up -d
    ```
-   (Если образ ещё не собран в GHCR, выполните `docker compose up -d --build`.)
+   (If the GHCR image hasn't been published yet, run `docker compose up -d --build`.)
 
-## Команды управления доступом
+## Admin Commands
 
-- `/chat_id` — узнать свой `user_id` и `chat_id` текущего чата.
-- `/allow_user [<id>]` — разрешить пользователя (по ID или ответом на его/пересланное сообщение; только для `admins`).
-- `/revoke_user [<id>]` — удалить пользователя из списка (только для `admins`).
-- `/allow_chat [<id>]` — разрешить текущий чат или чат по ID (только для `admins`).
-- `/revoke_chat [<id>]` — удалить чат из списка (только для `admins`).
-- `/list_access` — показать текущие списки `admins`, `users`, `chats` (только для `admins`).
-
-Изменения в `data/access.json` (через команды бота или ручное редактирование на сервере) применяются без перезапуска контейнера.
+- `/chat_id` — show your `user_id` and current `chat_id`.
+- `/allow_user [<id>]` — allow a user (by ID or by replying to their message / forwarded message; admins only).
+- `/revoke_user [<id>]` — remove a user from the allowlist (admins only).
+- `/allow_chat [<id>]` — allow the current chat or a specific chat ID (admins only).
+- `/revoke_chat [<id>]` — remove a chat from the allowlist (admins only).
+- `/list_access` — print current `admins`, `users`, and `chats` lists (admins only).
