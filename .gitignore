@@ -1,0 +1,8 @@
+.env
+data/access.json
+data/.*.tmp
+cookies/*.txt
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/

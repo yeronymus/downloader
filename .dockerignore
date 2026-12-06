@@ -1,0 +1,10 @@
+.git
+.env
+data/
+cookies/
+tests/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+README.md
