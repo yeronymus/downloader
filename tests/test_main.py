@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 try:
     from aiogram.enums import ChatMemberStatus, ChatType
+    from aiogram.exceptions import TelegramAPIError
     from aiogram.filters import CommandObject
 
     from bot import main as bot_main
@@ -185,3 +186,18 @@ class TestMainHandlers(unittest.IsolatedAsyncioTestCase):
         await bot_main.handle_chat_callback(leave_cb, bot)
         self.assertNotIn(-100555, bot_main.access_manager.snapshot()["chats"])
         bot.leave_chat.assert_awaited_once_with(-100555)
+
+    async def test_resolve_chat_target_adds_supergroup_prefix(self) -> None:
+        async def fake_get_chat(cid: int):
+            if cid == -1001575290387:
+                return types.SimpleNamespace(id=-1001575290387, title="Поэтический клуб")
+            raise TelegramAPIError(method="getChat", message="Bad Request: chat not found")
+
+        bot = types.SimpleNamespace(get_chat=fake_get_chat)
+        resolved_id, title = await bot_main._resolve_chat_target(bot, -1575290387)
+        self.assertEqual(resolved_id, -1001575290387)
+        self.assertEqual(title, "Поэтический клуб")
+
+        missing_id, missing_title = await bot_main._resolve_chat_target(bot, -999999)
+        self.assertEqual(missing_id, -999999)
+        self.assertIsNone(missing_title)

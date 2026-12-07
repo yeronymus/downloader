@@ -178,8 +178,26 @@ async def cmd_revoke_user(message: Message, command: CommandObject) -> None:
     await message.reply(text, parse_mode="HTML")
 
 
+async def _resolve_chat_target(bot: Bot, target: int) -> tuple[int, str | None]:
+    try:
+        chat = await bot.get_chat(target)
+        return chat.id, chat.title
+    except TelegramAPIError:
+        pass
+
+    if target < 0 and not str(target).startswith("-100"):
+        candidate = int(f"-100{abs(target)}")
+        try:
+            chat = await bot.get_chat(candidate)
+            return chat.id, chat.title
+        except TelegramAPIError:
+            pass
+
+    return target, None
+
+
 @router.message(Command("allow_chat"))
-async def cmd_allow_chat(message: Message, command: CommandObject) -> None:
+async def cmd_allow_chat(message: Message, command: CommandObject, bot: Bot) -> None:
     if not access_manager.is_admin(_sender_id(message)):
         return
     target = _parse_chat_id(message, command)
@@ -190,11 +208,18 @@ async def cmd_allow_chat(message: Message, command: CommandObject) -> None:
             parse_mode="HTML",
         )
         return
-    added = await access_manager.mutate("chats", target, add=True)
+    resolved_id, title = await _resolve_chat_target(bot, target)
+    added = await access_manager.mutate("chats", resolved_id, add=True)
+    if title:
+        label = f"«<b>{html.escape(title)}</b>» (<code>{resolved_id}</code>)"
+        suffix = ""
+    else:
+        label = f"<code>{resolved_id}</code>"
+        suffix = "\n<i>(бот пока не видит этот чат — проверь ID и наличие бота в группе)</i>"
     text = (
-        f"Chat <code>{target}</code> добавлен."
+        f"Chat {label} добавлен.{suffix}"
         if added
-        else f"Chat <code>{target}</code> уже в списке."
+        else f"Chat {label} уже в списке.{suffix}"
     )
     await message.reply(text, parse_mode="HTML")
 
