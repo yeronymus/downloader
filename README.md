@@ -55,11 +55,17 @@ Because TikTok, Instagram, and YouTube frequently change their APIs and anti-bot
    ```
    (If the GHCR image hasn't been published yet, run `docker compose up -d --build`.)
 
+## Group Onboarding & Access Control
+
+- **Admin-only group protection:** If a non-admin adds the bot to an unapproved group, the bot automatically leaves via `leave_chat` and sends an alert to all admins in DM.
+- **Zero-noise DM approval:** When an admin adds the bot to a group, the bot sends an approval card directly to that admin's DM with **✅ Allow group** / **🚪 Leave group** buttons (plus the `/allow_chat <chat_id>` command), so no setup commands ever need to be typed inside friends' group chats.
+- **Automatic cleanup & migration:** Removing the bot from a group revokes that group's `chat_id`, and upgrading a group to a supergroup automatically migrates its `chat_id`.
+
 ## Admin Commands
 
 - `/chat_id` — show your `user_id` and current `chat_id`.
-- `/allow_user [<id>]` — allow a user (by ID or by replying to their message / forwarded message; admins only).
+- `/allow_user [<id>]` — allow a user in DM (by ID or by replying to their message / forwarded message; admins only).
 - `/revoke_user [<id>]` — remove a user from the allowlist (admins only).
-- `/allow_chat [<id>]` — allow the current chat or a specific chat ID (admins only).
-- `/revoke_chat [<id>]` — remove a chat from the allowlist (admins only).
+- `/allow_chat [<id>]` — allow a group by ID from DM (or the current group; admins only).
+- `/revoke_chat [<id>]` — remove a group by ID from DM (or the current group; admins only).
 - `/list_access` — print current `admins`, `users`, and `chats` lists (admins only).

@@ -6,9 +6,15 @@ import tempfile
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatMemberStatus, ChatType
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
+    CallbackQuery,
+    ChatMemberUpdated,
     FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
     Message,
@@ -26,7 +32,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("media-bot")
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
 ACCESS_FILE = os.getenv("ACCESS_FILE", "/app/data/access.json")
 COOKIES_DIR = os.getenv("COOKIES_DIR", "/app/cookies")
 MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))
@@ -37,11 +42,16 @@ access_manager = AccessManager(ACCESS_FILE)
 semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 router = Router()
 
+_MEMBER_STATUSES = frozenset(
+    {ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR}
+)
+_CHAT_CALLBACK_ACTIONS = frozenset({"chat_allow", "chat_revoke", "chat_leave"})
+
 
 def _parse_user_id(message: Message, command: CommandObject) -> int | None:
     if command.args:
         try:
-            return int(command.args.strip())
+            return int(command.args.strip().split()[0])
         except ValueError:
             return None
 
@@ -61,14 +71,62 @@ def _parse_user_id(message: Message, command: CommandObject) -> int | None:
 def _parse_chat_id(message: Message, command: CommandObject) -> int | None:
     if command.args:
         try:
-            return int(command.args.strip())
+            return int(command.args.strip().split()[0])
         except ValueError:
             return None
+    if message.chat.type == ChatType.PRIVATE:
+        return None
     return message.chat.id
 
 
 def _sender_id(message: Message) -> int | None:
     return message.from_user.id if message.from_user else None
+
+
+def _chat_pending_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Разрешить группу",
+                    callback_data=f"chat_allow:{chat_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🚪 Выйти из группы",
+                    callback_data=f"chat_leave:{chat_id}",
+                ),
+            ]
+        ]
+    )
+
+
+def _chat_allowed_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🚫 Отключить",
+                    callback_data=f"chat_revoke:{chat_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🚪 Выйти из группы",
+                    callback_data=f"chat_leave:{chat_id}",
+                ),
+            ]
+        ]
+    )
+
+
+def parse_chat_callback(data: str | None) -> tuple[str, int] | None:
+    if not data or ":" not in data:
+        return None
+    action, raw_id = data.split(":", 1)
+    if action not in _CHAT_CALLBACK_ACTIONS:
+        return None
+    try:
+        return action, int(raw_id)
+    except ValueError:
+        return None
 
 
 @router.message(Command("chat_id"))
@@ -126,7 +184,11 @@ async def cmd_allow_chat(message: Message, command: CommandObject) -> None:
         return
     target = _parse_chat_id(message, command)
     if target is None:
-        await message.reply("Некорректный chat_id.")
+        await message.reply(
+            "Укажи ID группы, например: <code>/allow_chat -1001234567890</code> "
+            "(при добавлении бота в группу карточка с кнопкой приходит сюда автоматически).",
+            parse_mode="HTML",
+        )
         return
     added = await access_manager.mutate("chats", target, add=True)
     text = (
@@ -143,7 +205,11 @@ async def cmd_revoke_chat(message: Message, command: CommandObject) -> None:
         return
     target = _parse_chat_id(message, command)
     if target is None:
-        await message.reply("Некорректный chat_id.")
+        await message.reply(
+            "Укажи ID группы, например: <code>/revoke_chat -1001234567890</code> "
+            "(при добавлении бота в группу карточка с кнопкой приходит сюда автоматически).",
+            parse_mode="HTML",
+        )
         return
     removed = await access_manager.mutate("chats", target, add=False)
     text = (
@@ -165,6 +231,143 @@ async def cmd_list_access(message: Message) -> None:
         f"Chats: <code>{html.escape(str(snap['chats']))}</code>",
         parse_mode="HTML",
     )
+
+
+@router.my_chat_member()
+async def handle_my_chat_member(event: ChatMemberUpdated, bot: Bot) -> None:
+    if event.chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
+        return
+
+    was_member = event.old_chat_member.status in _MEMBER_STATUSES
+    is_member = event.new_chat_member.status in _MEMBER_STATUSES
+
+    chat_id = event.chat.id
+    chat_title = html.escape(event.chat.title or str(chat_id))
+
+    if was_member and not is_member:
+        removed = await access_manager.mutate("chats", chat_id, add=False)
+        if removed:
+            logger.info("Bot removed from chat %s (%s); revoked access", chat_id, chat_title)
+        return
+
+    if not was_member and is_member:
+        actor = event.from_user
+        actor_id = actor.id if actor else None
+        actor_name = html.escape(actor.full_name) if actor else "неизвестный"
+
+        already_allowed = chat_id in access_manager.snapshot()["chats"]
+
+        if not access_manager.is_admin(actor_id) and not already_allowed:
+            try:
+                await bot.leave_chat(chat_id)
+            except TelegramAPIError as exc:
+                logger.warning("Failed to leave unauthorized chat %s: %s", chat_id, exc)
+
+            alert = (
+                f"🚫 Пользователь <code>{actor_id}</code> ({actor_name}) попытался добавить "
+                f"бота в группу «<b>{chat_title}</b>» (<code>{chat_id}</code>) — бот автоматически вышел."
+            )
+            for admin_id in access_manager.snapshot()["admins"]:
+                try:
+                    await bot.send_message(admin_id, alert, parse_mode="HTML")
+                except TelegramAPIError as exc:
+                    logger.warning("Failed to notify admin %s: %s", admin_id, exc)
+            return
+
+        if access_manager.is_admin(actor_id) and actor_id is not None:
+            if already_allowed:
+                text = (
+                    f"ℹ️ Бот добавлен в уже разрешённую группу «<b>{chat_title}</b>» "
+                    f"(<code>{chat_id}</code>)."
+                )
+                kb = _chat_allowed_keyboard(chat_id)
+            else:
+                text = (
+                    f"➕ Бот добавлен в группу «<b>{chat_title}</b>»\n"
+                    f"ID: <code>{chat_id}</code>\n\n"
+                    f"Нажми кнопку ниже или отправь:\n"
+                    f"<code>/allow_chat {chat_id}</code>"
+                )
+                kb = _chat_pending_keyboard(chat_id)
+
+            try:
+                await bot.send_message(
+                    actor_id, text, reply_markup=kb, parse_mode="HTML"
+                )
+            except TelegramAPIError as exc:
+                logger.warning("Failed to send group approval DM to %s: %s", actor_id, exc)
+
+
+@router.callback_query()
+async def handle_chat_callback(callback: CallbackQuery, bot: Bot) -> None:
+    parsed = parse_chat_callback(callback.data)
+    if not parsed:
+        return
+
+    if not access_manager.is_admin(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    action, chat_id = parsed
+    edit_text = getattr(callback.message, "edit_text", None)
+
+    if action == "chat_allow":
+        await access_manager.mutate("chats", chat_id, add=True)
+        if callable(edit_text):
+            await edit_text(
+                f"✅ Группа <code>{chat_id}</code> разрешена. "
+                "Все участники группы могут отправлять ссылки.",
+                reply_markup=_chat_allowed_keyboard(chat_id),
+                parse_mode="HTML",
+            )
+        await callback.answer("Группа разрешена")
+    elif action == "chat_revoke":
+        await access_manager.mutate("chats", chat_id, add=False)
+        if callable(edit_text):
+            await edit_text(
+                f"🚫 Доступ для группы <code>{chat_id}</code> отключён.",
+                reply_markup=_chat_pending_keyboard(chat_id),
+                parse_mode="HTML",
+            )
+        await callback.answer("Доступ отключён")
+    elif action == "chat_leave":
+        await access_manager.mutate("chats", chat_id, add=False)
+        try:
+            await bot.leave_chat(chat_id)
+        except TelegramAPIError as exc:
+            logger.info("leave_chat(%s) skipped or failed: %s", chat_id, exc)
+        if callable(edit_text):
+            await edit_text(
+                f"🚪 Бот вышел из группы <code>{chat_id}</code> и удалил её из списка.",
+                reply_markup=None,
+                parse_mode="HTML",
+            )
+        await callback.answer("Бот вышел из группы")
+
+
+@router.message(F.migrate_to_chat_id)
+async def handle_chat_migration(message: Message, bot: Bot) -> None:
+    old_id = message.chat.id
+    new_id = message.migrate_to_chat_id
+    if not new_id:
+        return
+    if old_id not in access_manager.snapshot()["chats"]:
+        return
+
+    await access_manager.mutate("chats", old_id, add=False)
+    await access_manager.mutate("chats", new_id, add=True)
+    logger.info("Migrated allowed chat %s -> %s", old_id, new_id)
+
+    for admin_id in access_manager.snapshot()["admins"]:
+        try:
+            await bot.send_message(
+                admin_id,
+                f"🔄 Группа преобразована в супергруппу: "
+                f"<code>{old_id}</code> → <code>{new_id}</code> (доступ перенесён).",
+                parse_mode="HTML",
+            )
+        except TelegramAPIError as exc:
+            logger.warning("Failed to notify admin %s of migration: %s", admin_id, exc)
 
 
 async def _send_single_media(message: Message, item: MediaItem) -> None:
@@ -230,21 +433,21 @@ async def handle_media_link(message: Message, bot: Bot) -> None:
                         )
             except DownloadError as exc:
                 logger.warning("Failed URL %s: %s", url, exc)
-                if message.chat.type == "private":
+                if message.chat.type == ChatType.PRIVATE:
                     await message.reply(str(exc))
             except Exception:
                 logger.exception("Unhandled error while processing %s", url)
-                if message.chat.type == "private":
+                if message.chat.type == ChatType.PRIVATE:
                     await message.reply("Произошла внутренняя ошибка при обработке ссылки.")
 
 
 async def main() -> None:
-    bot = Bot(token=BOT_TOKEN)
+    bot = Bot(token=os.environ["BOT_TOKEN"])
     dp = Dispatcher()
     dp.message.outer_middleware(AccessMiddleware(access_manager))
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
 if __name__ == "__main__":
