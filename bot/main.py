@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.enums import ChatMemberStatus, ChatType
+from aiogram.enums import ChatMemberStatus, ChatType, MessageEntityType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
@@ -23,7 +23,7 @@ from aiogram.types import (
 from aiogram.utils.chat_action import ChatActionSender
 
 from bot.access import AccessManager, AccessMiddleware
-from bot.downloader import extract_supported_url, fetch_media
+from bot.downloader import extract_supported_url, fetch_media, validate_supported_url
 from bot.media import DownloadError, MediaItem, chunk_media_items
 
 logging.basicConfig(
@@ -409,11 +409,35 @@ async def _send_single_media(message: Message, item: MediaItem) -> None:
         await message.reply_photo(photo=input_file)
 
 
+def extract_supported_url_from_message(message: Message) -> str | None:
+    for text, entities in (
+        (message.text, message.entities),
+        (message.caption, message.caption_entities),
+    ):
+        if entities:
+            for entity in entities:
+                if entity.type == MessageEntityType.TEXT_LINK and entity.url:
+                    if validated := validate_supported_url(entity.url):
+                        return validated
+                elif entity.type == MessageEntityType.URL and text:
+                    if validated := validate_supported_url(entity.extract_from(text)):
+                        return validated
+
+    link_preview = getattr(message, "link_preview_options", None)
+    if link_preview and getattr(link_preview, "url", None):
+        if validated := validate_supported_url(link_preview.url):
+            return validated
+
+    return extract_supported_url(message.text or message.caption)
+
+
 @router.message(F.text | F.caption)
 async def handle_media_link(message: Message, bot: Bot) -> None:
-    url = extract_supported_url(message.text or message.caption)
+    url = extract_supported_url_from_message(message)
     if not url:
         return
+
+    logger.info("Matched URL in chat %s: %s", message.chat.id, url)
 
     async with semaphore:
         async with ChatActionSender.upload_video(bot=bot, chat_id=message.chat.id):

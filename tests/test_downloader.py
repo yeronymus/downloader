@@ -56,6 +56,42 @@ class TestExtractSupportedUrl(unittest.TestCase):
                 "https://youtube.com/shorts/abcDEF12345",
                 "https://youtube.com/shorts/abcDEF12345",
             ),
+            (
+                "Глянь Https://www.instagram.com/reel/ABC123xyz/ топ",
+                "https://www.instagram.com/reel/ABC123xyz/",
+            ),
+            (
+                "гляньhttps://www.tiktok.com/@user/video/12345😂",
+                "https://www.tiktok.com/@user/video/12345",
+            ),
+            (
+                "https://vm.tiktok.com/ZM12345/ахаха",
+                "https://vm.tiktok.com/ZM12345/",
+            ),
+            (
+                "смотри instagram.com/reel/ABC123/ топ",
+                "https://instagram.com/reel/ABC123/",
+            ),
+            (
+                "вот vm.tiktok.com/ZM12345/ глянь",
+                "https://vm.tiktok.com/ZM12345/",
+            ),
+            (
+                "youtube.com/shorts/dQw4w9WgXcQ ор",
+                "https://youtube.com/shorts/dQw4w9WgXcQ",
+            ),
+            (
+                "зацени `https://www.tiktok.com/@user/video/999` и «https://instagram.com/p/XYZ1/»",
+                "https://www.tiktok.com/@user/video/999",
+            ),
+            (
+                "читал https://example.com/news а потом нашел https://instagr.am/reel/ABC123/",
+                "https://instagr.am/reel/ABC123/",
+            ),
+            (
+                "гляньinstagram.com/reel/ABC123/",
+                "https://instagram.com/reel/ABC123/",
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -77,6 +113,9 @@ class TestExtractSupportedUrl(unittest.TestCase):
             "https://www.instagram.com/",
             "https://127.0.0.1/shorts/123",
             "ftp://tiktok.com/@user/video/123",
+            "https://evil.com/tiktok.com/@user/video/123",
+            "user:pass@tiktok.com/@user/video/123",
+            "evil-tiktok.com/@user/video/123",
         ]
         for raw in rejected:
             with self.subTest(raw=raw):
@@ -94,6 +133,9 @@ class TestSelectCookies(unittest.TestCase):
 
             self.assertEqual(
                 select_cookies("https://www.instagram.com/p/ABC/", cookies_dir), ig
+            )
+            self.assertEqual(
+                select_cookies("https://instagr.am/reel/ABC/", cookies_dir), ig
             )
             self.assertEqual(
                 select_cookies(

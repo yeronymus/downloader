@@ -6,9 +6,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 try:
-    from aiogram.enums import ChatMemberStatus, ChatType
+    from aiogram.enums import ChatMemberStatus, ChatType, MessageEntityType
     from aiogram.exceptions import TelegramAPIError
     from aiogram.filters import CommandObject
+    from aiogram.types import MessageEntity
 
     from bot import main as bot_main
     from bot.access import AccessManager
@@ -201,3 +202,57 @@ class TestMainHandlers(unittest.IsolatedAsyncioTestCase):
         missing_id, missing_title = await bot_main._resolve_chat_target(bot, -999999)
         self.assertEqual(missing_id, -999999)
         self.assertIsNone(missing_title)
+
+    def test_extract_url_from_message_entities(self) -> None:
+        text_link_msg = types.SimpleNamespace(
+            text="Смотри какое видео",
+            caption=None,
+            entities=[
+                MessageEntity(
+                    type=MessageEntityType.TEXT_LINK,
+                    offset=7,
+                    length=5,
+                    url="https://www.instagram.com/reel/ABC123/",
+                )
+            ],
+            caption_entities=None,
+            link_preview_options=None,
+        )
+        self.assertEqual(
+            bot_main.extract_supported_url_from_message(text_link_msg),
+            "https://www.instagram.com/reel/ABC123/",
+        )
+
+        # Emoji before URL uses 2 UTF-16 code units; entity.extract_from handles it accurately
+        emoji_text = "😂 vm.tiktok.com/ZM12345/ топ"
+        url_entity_msg = types.SimpleNamespace(
+            text=emoji_text,
+            caption=None,
+            entities=[
+                MessageEntity(
+                    type=MessageEntityType.URL,
+                    offset=3,
+                    length=22,
+                )
+            ],
+            caption_entities=None,
+            link_preview_options=None,
+        )
+        self.assertEqual(
+            bot_main.extract_supported_url_from_message(url_entity_msg),
+            "https://vm.tiktok.com/ZM12345/",
+        )
+
+        preview_msg = types.SimpleNamespace(
+            text="зацени видос",
+            caption=None,
+            entities=None,
+            caption_entities=None,
+            link_preview_options=types.SimpleNamespace(
+                url="https://www.youtube.com/shorts/dQw4w9WgXcQ"
+            ),
+        )
+        self.assertEqual(
+            bot_main.extract_supported_url_from_message(preview_msg),
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+        )

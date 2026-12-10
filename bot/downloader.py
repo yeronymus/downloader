@@ -19,8 +19,16 @@ from bot.media import (
 
 logger = logging.getLogger("media-bot.downloader")
 
-URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
+_URL_BODY = r"[!#$%&()*+,\-./0-9:;=?@A-Z\[\\\]^_a-z{|}~]+"
+URL_REGEX = re.compile(rf"https?://{_URL_BODY}", re.IGNORECASE)
+BARE_URL_REGEX = re.compile(
+    r"(?:^|[\s(\[\"'«`,;:!?]|[^\x00-\x7f])"
+    r"((?:(?:[a-z0-9-]+\.)?(?:tiktok\.com|instagram\.com|instagr\.am)"
+    rf"|(?:www\.|m\.)?youtube\.com/shorts)/{_URL_BODY})",
+    re.IGNORECASE,
+)
 YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com"})
+_STRIP_TRAILING_CHARS = ".,;:!?)]}»\"'`"
 
 
 @dataclass
@@ -35,31 +43,60 @@ def host_matches(host: str, domain: str) -> bool:
     return host == domain or host.endswith(f".{domain}")
 
 
+def validate_supported_url(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+    cleaned = raw_url.strip().lstrip("(<[\"'«`").rstrip(_STRIP_TRAILING_CHARS)
+    if not cleaned:
+        return None
+
+    if "://" in cleaned:
+        scheme_part, rest = cleaned.split("://", 1)
+        if scheme_part.lower() not in {"http", "https"}:
+            return None
+        normalized = f"{scheme_part.lower()}://{rest}"
+    else:
+        authority = cleaned.split("/", 1)[0]
+        if ":" in authority or "@" in authority:
+            return None
+        normalized = f"https://{cleaned}"
+
+    parsed = urlparse(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password:
+        return None
+
+    host = parsed.hostname.lower().rstrip(".")
+    path = parsed.path or ""
+
+    if host in YOUTUBE_HOSTS:
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 2 and parts[0] == "shorts" and parts[1]:
+            return normalized
+        return None
+
+    if (
+        host_matches(host, "tiktok.com")
+        or host_matches(host, "instagram.com")
+        or host_matches(host, "instagr.am")
+    ):
+        if path.strip("/"):
+            return normalized
+        return None
+
+    return None
+
+
 def extract_supported_url(text: str | None) -> str | None:
     if not text:
         return None
     for match in URL_REGEX.findall(text):
-        cleaned = match.rstrip(".,;:!?)]}")
-        parsed = urlparse(cleaned)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            continue
-        if parsed.username or parsed.password:
-            continue
-
-        host = parsed.hostname.lower().rstrip(".")
-        path = parsed.path or ""
-
-        if host in YOUTUBE_HOSTS:
-            parts = [p for p in path.split("/") if p]
-            if len(parts) >= 2 and parts[0] == "shorts" and parts[1]:
-                return cleaned
-            continue
-
-        if host_matches(host, "tiktok.com") or host_matches(host, "instagram.com"):
-            if path.strip("/"):
-                return cleaned
-            continue
-
+        if validated := validate_supported_url(match):
+            return validated
+    for match in BARE_URL_REGEX.findall(text):
+        if validated := validate_supported_url(match):
+            return validated
     return None
 
 
@@ -71,7 +108,7 @@ def select_cookies(url: str, cookies_dir: Path | None) -> Path | None:
     if not host:
         return None
 
-    if host_matches(host, "instagram.com"):
+    if host_matches(host, "instagram.com") or host_matches(host, "instagr.am"):
         for name in ("instagram.txt", "cookies.txt"):
             candidate = cookies_dir / name
             if candidate.is_file():
@@ -281,7 +318,8 @@ async def fetch_media(
     is_tiktok = host_matches(host, "tiktok.com")
 
     prefer_gallery = (is_tiktok and "/photo/" in parsed.path) or (
-        host_matches(host, "instagram.com") and "/p/" in parsed.path
+        (host_matches(host, "instagram.com") or host_matches(host, "instagr.am"))
+        and "/p/" in parsed.path
     )
 
     ytdlp_dir = work_dir / "ytdlp"
